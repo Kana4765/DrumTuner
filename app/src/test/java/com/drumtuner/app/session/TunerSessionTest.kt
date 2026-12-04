@@ -336,6 +336,58 @@ class TunerSessionTest {
         assertEquals(2, all.size)
     }
 
+    /** Lug values, decays and position of every head, ignoring the transient "restored" flag. */
+    private fun snapshot(heads: Map<HeadKey, HeadState>) =
+        heads.mapValues { (_, h) -> Triple(h.lugs, h.activeLug, h.complete) }
+
+    @Test
+    fun switchingKitsAndBackRestoresHeadMeasurements() {
+        val s = session()
+        val kitA = s.state.activeKitId
+
+        // Kit A: tom 1 batter (lug 1 locked, lug 4 started, with a decay) + snare resonant
+        s.selectShell("tom1")
+        s.hit(180.0); s.hit(180.2)
+        val decayId = hitId; s.hit(176.0)
+        s.onDecay(decayId, 410.0)
+        s.selectShell("snare"); s.selectSide(HeadSide.RESONANT)
+        s.hit(330.0)
+        val headsA = snapshot(s.state.heads)
+        assertEquals(2, headsA.size)
+
+        // Kit B gets its own, different measurements
+        s.newKit("Club backline")
+        val kitB = s.state.activeKitId
+        assertTrue(s.state.heads.isEmpty())
+        s.selectShell("floor1")
+        s.hit(150.0); s.hit(150.1)
+        val headsB = snapshot(s.state.heads)
+
+        // A → B → A in memory: nothing is wiped
+        s.selectKit(kitA)
+        assertEquals(headsA, snapshot(s.state.heads))
+        s.selectShell("tom1"); s.selectSide(HeadSide.BATTER)
+        assertEquals(180.1, s.state.currentHead.lug(1).lockedHz!!, 1e-9)
+        assertEquals(listOf(410.0), s.state.currentHead.lug(4).decays)
+        s.selectKit(kitB)
+        assertEquals(headsB, snapshot(s.state.heads))
+
+        // Process death while kit B is active: both kits come back from heads_json
+        val kits = com.drumtuner.app.data.KitJson.decode(s.exportJson())
+        val json = s.exportHeadsJson()
+        assertEquals(setOf(kitA, kitB), HeadsJson.decode(json).keys)
+        now += 5 * 60_000L
+        val r = TunerSession(kits, kitB, json, newId = { "r" }, clock = { now })
+        assertEquals(headsB, snapshot(r.state.heads))
+        r.selectKit(kitA)
+        assertEquals(headsA, snapshot(r.state.heads))
+        assertTrue(r.state.heads.values.all { it.restored })
+        r.selectShell("tom1")
+        assertEquals("Saved 5m ago", r.savedAgeLabel())
+        r.selectKit(kitB)
+        assertEquals(headsB, snapshot(r.state.heads))
+    }
+
     @Test
     fun ageLabels() {
         assertEquals("Saved just now", HeadsJson.ageLabel(0, 30_000))
