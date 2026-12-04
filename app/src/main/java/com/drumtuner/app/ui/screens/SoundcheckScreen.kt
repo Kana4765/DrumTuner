@@ -1,5 +1,3 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
-
 package com.drumtuner.app.ui.screens
 
 import androidx.compose.foundation.Canvas
@@ -8,19 +6,15 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -42,12 +36,14 @@ import com.drumtuner.app.dsp.WireReading
 import com.drumtuner.app.dsp.WireZone
 import com.drumtuner.app.session.SessionState
 import com.drumtuner.app.session.SoundcheckMode
-import com.drumtuner.app.tuning.DrumType
+import com.drumtuner.app.tuning.Shell
 import com.drumtuner.app.ui.components.SectionCard
 import com.drumtuner.app.ui.components.SegmentedRow
+import com.drumtuner.app.ui.components.SmallButton
 import com.drumtuner.app.ui.components.fmt1
 import com.drumtuner.app.ui.components.fmtMs
-import com.drumtuner.app.ui.theme.StageColors
+import com.drumtuner.app.ui.theme.LocalStagePalette
+import com.drumtuner.app.ui.theme.StagePalette
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -76,16 +72,17 @@ fun SoundcheckScreen(vm: TunerViewModel, state: SessionState) {
     }
 }
 
-private fun zoneColor(zone: WireZone): Color = when (zone) {
-    WireZone.RATTLY -> StageColors.Warn
-    WireZone.CRISP -> StageColors.InTune
-    WireZone.CHOKED -> StageColors.Bad
+private fun zoneColor(zone: WireZone, p: StagePalette): Color = when (zone) {
+    WireZone.RATTLY -> p.near
+    WireZone.CRISP -> p.inTune
+    WireZone.CHOKED -> p.far
 }
 
 @Composable
 private fun WirePanel(state: SessionState) {
+    val p = LocalStagePalette.current
     SectionCard("Snare Wire Tension Meter") {
-        Text("Engage the snares and hit the snare centre once.", color = StageColors.TextDim, fontSize = 13.sp)
+        Text("Engage the snares and hit the centre of ${state.wireShell.label} once.", color = p.textSecondary, fontSize = 13.sp)
         WireGauge(state.wire)
         val w = state.wire
         Text(
@@ -94,7 +91,7 @@ private fun WirePanel(state: SessionState) {
             textAlign = TextAlign.Center,
             fontSize = 26.sp,
             fontWeight = FontWeight.Black,
-            color = w?.let { zoneColor(it.zone) } ?: StageColors.Idle,
+            color = w?.let { zoneColor(it.zone, p) } ?: p.inactive,
         )
         if (w != null) {
             val pitch = state.wirePitchHz
@@ -103,7 +100,7 @@ private fun WirePanel(state: SessionState) {
                     (pitch?.let { "  ·  pitch ${fmt1(it)} Hz ${PitchMath.reading(it)?.label ?: ""}" } ?: ""),
                 modifier = Modifier.fillMaxWidth(),
                 textAlign = TextAlign.Center,
-                color = StageColors.TextDim,
+                color = p.textSecondary,
                 fontSize = 13.sp,
             )
             Text(
@@ -114,6 +111,7 @@ private fun WirePanel(state: SessionState) {
                 },
                 modifier = Modifier.fillMaxWidth(),
                 textAlign = TextAlign.Center,
+                color = p.textPrimary,
                 fontWeight = FontWeight.SemiBold,
             )
         }
@@ -123,8 +121,15 @@ private fun WirePanel(state: SessionState) {
 /** Semicircular gauge: Rattly (left) → Crisp Sweet Spot → Choked (right). */
 @Composable
 private fun WireGauge(reading: WireReading?) {
-    val rattlyEnd = 1f - ((SnareWire.RATTLY_ABOVE_DB + 32.0) / 34.0).toFloat()   // display x where Rattly ends
-    val chokedStart = 1f - ((SnareWire.CHOKED_BELOW_DB + 32.0) / 34.0).toFloat() // display x where Choked starts
+    val p = LocalStagePalette.current
+    val rattlyEnd = 1f - ((SnareWire.RATTLY_ABOVE_DB + 32.0) / 34.0).toFloat()
+    val chokedStart = 1f - ((SnareWire.CHOKED_BELOW_DB + 32.0) / 34.0).toFloat()
+    val needle = p.textPrimary
+    val segments = listOf(
+        Triple(0f, rattlyEnd, p.near),
+        Triple(rattlyEnd, chokedStart, p.inTune),
+        Triple(chokedStart, 1f, p.far),
+    )
     Canvas(
         Modifier
             .fillMaxWidth()
@@ -135,14 +140,9 @@ private fun WireGauge(reading: WireReading?) {
         val c = Offset(size.width / 2f, size.height - stroke / 2f)
         val topLeft = Offset(c.x - r, c.y - r)
         val arcSize = Size(r * 2, r * 2)
-        val segments = listOf(
-            Triple(0f, rattlyEnd, StageColors.Warn),
-            Triple(rattlyEnd, chokedStart, StageColors.InTune),
-            Triple(chokedStart, 1f, StageColors.Bad),
-        )
         for ((from, to, color) in segments) {
             drawArc(
-                color = color.copy(alpha = 0.85f),
+                color = color,
                 startAngle = 180f + from * 180f,
                 sweepAngle = (to - from) * 180f,
                 useCenter = false,
@@ -155,62 +155,60 @@ private fun WireGauge(reading: WireReading?) {
             val x = 1f - reading.gaugePosition
             val angle = PI + x * PI
             val end = Offset(c.x + (r * 0.92f) * cos(angle).toFloat(), c.y + (r * 0.92f) * sin(angle).toFloat())
-            drawLine(color = Color.White, start = c, end = end, strokeWidth = 5.dp.toPx(), cap = StrokeCap.Round)
+            drawLine(color = needle, start = c, end = end, strokeWidth = 5.dp.toPx(), cap = StrokeCap.Round)
         }
-        drawCircle(color = Color.White, radius = 8.dp.toPx(), center = c)
+        drawCircle(color = needle, radius = 8.dp.toPx(), center = c)
     }
     Row(Modifier.fillMaxWidth()) {
-        Text("Rattly", color = StageColors.Warn, fontSize = 12.sp, modifier = Modifier.weight(1f))
-        Text("Crisp Sweet Spot", color = StageColors.InTune, fontSize = 12.sp, modifier = Modifier.weight(1f), textAlign = TextAlign.Center)
-        Text("Choked", color = StageColors.Bad, fontSize = 12.sp, modifier = Modifier.weight(1f), textAlign = TextAlign.End)
+        Text("Rattly", color = p.near, fontSize = 12.sp, modifier = Modifier.weight(1f))
+        Text("Crisp Sweet Spot", color = p.inTune, fontSize = 12.sp, modifier = Modifier.weight(1f), textAlign = TextAlign.Center)
+        Text("Choked", color = p.far, fontSize = 12.sp, modifier = Modifier.weight(1f), textAlign = TextAlign.End)
     }
 }
 
 @Composable
 private fun LineCheckPanel(vm: TunerViewModel, state: SessionState) {
+    val p = LocalStagePalette.current
     SectionCard("60-Second Line Check") {
         Text(
             "Hit each drum once in the centre. Pitch is compared with the saved reference (or the key target), sustain with the saved reference.",
-            color = StageColors.TextDim,
+            color = p.textSecondary,
             fontSize = 13.sp,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(onClick = { vm.act { startLineCheck() } }) {
-                Text(if (state.lineCheck.isEmpty() && state.lineCheckDrum == null) "Start" else "Restart")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(
+                onClick = { vm.act { startLineCheck() } },
+                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
+            ) {
+                Text(if (state.lineCheck.isEmpty() && state.lineCheckShellId == null) "Start" else "Restart")
             }
-            OutlinedButton(onClick = { vm.act { saveLineCheckAsReference() } }, enabled = state.lineCheck.isNotEmpty()) {
-                Text("Save as reference")
-            }
+            SmallButton("Save as reference", onClick = { vm.act { saveLineCheckAsReference() } }, enabled = state.lineCheck.isNotEmpty())
         }
-        state.message?.let {
-            Text(it, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-        }
-        DrumType.values().filter { state.kit.shell(it).enabled }.forEach { drum ->
-            LineCheckRow(vm, state, drum)
-        }
-        OutlinedButton(onClick = { vm.act { clearReferences() } }) { Text("Clear saved references") }
+        state.message?.let { Text(it, color = p.accent, fontWeight = FontWeight.SemiBold) }
+        state.enabledShells.forEach { shell -> LineCheckRow(vm, state, shell) }
+        SmallButton("Clear saved references", onClick = { vm.act { clearReferences() } })
     }
 }
 
 @Composable
-private fun LineCheckRow(vm: TunerViewModel, state: SessionState, drum: DrumType) {
-    val active = state.lineCheckDrum == drum
-    val entry = state.lineCheck[drum]
-    val ref = vm.lineCheckReferenceHz(drum, state)
-    val refDecay = state.kit.shell(drum).refDecayMs
-    val shape = RoundedCornerShape(10.dp)
+private fun LineCheckRow(vm: TunerViewModel, state: SessionState, shell: Shell) {
+    val p = LocalStagePalette.current
+    val active = state.lineCheckShellId == shell.id
+    val entry = state.lineCheck[shell.id]
+    val ref = vm.lineCheckReferenceHz(shell.id, state)
+    val refDecay = shell.refDecayMs
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface)
-            .clickable { vm.act { selectLineCheckDrum(drum) } }
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (active) p.accentContainer else p.well)
+            .clickable { vm.act { selectLineCheckShell(shell.id) } }
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(drum.label, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            if (active) Text("◀ HIT NOW", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Black)
+            Text(shell.label, color = p.textPrimary, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            if (active) Text("◀ HIT NOW", color = p.accent, fontWeight = FontWeight.Black)
         }
         val pitch = entry?.pitchHz
         val pitchText = when {
@@ -223,10 +221,10 @@ private fun LineCheckRow(vm: TunerViewModel, state: SessionState, drum: DrumType
             }
         }
         val pitchColor = when {
-            pitch == null || ref == null -> StageColors.TextDim
-            abs(PitchMath.centsBetween(pitch, ref)) <= 15 -> StageColors.InTune
-            abs(PitchMath.centsBetween(pitch, ref)) <= 50 -> StageColors.Warn
-            else -> StageColors.Bad
+            pitch == null || ref == null -> p.textSecondary
+            abs(PitchMath.centsBetween(pitch, ref)) <= 15 -> p.inTune
+            abs(PitchMath.centsBetween(pitch, ref)) <= 50 -> p.near
+            else -> p.far
         }
         Text(pitchText, color = pitchColor, fontSize = 14.sp)
         val decay = entry?.decayMs
@@ -238,8 +236,7 @@ private fun LineCheckRow(vm: TunerViewModel, state: SessionState, drum: DrumType
                 "Sustain: ${fmtMs(decay)} vs ${fmtMs(refDecay)}  (${if (pct >= 0) "+" else ""}$pct%)"
             }
         }
-        val sustainColor = if (decay != null && refDecay != null && decay < refDecay * 0.65) StageColors.Bad else StageColors.TextDim
+        val sustainColor = if (decay != null && refDecay != null && decay < refDecay * 0.65) p.far else p.textSecondary
         Text(sustainText, color = sustainColor, fontSize = 14.sp)
     }
-    Spacer(Modifier.height(2.dp))
 }

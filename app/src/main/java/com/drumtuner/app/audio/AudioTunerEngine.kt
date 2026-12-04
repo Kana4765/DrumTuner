@@ -17,6 +17,10 @@ import com.drumtuner.app.dsp.SnareWire
 import com.drumtuner.app.dsp.SpectrumAnalyzer
 import com.drumtuner.app.dsp.TransientGate
 import com.drumtuner.app.tuning.Band
+import com.drumtuner.app.tuning.OvertoneSelector
+import com.drumtuner.app.tuning.PeakMode
+import com.drumtuner.app.tuning.SearchSpec
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -33,7 +37,7 @@ import kotlin.math.sqrt
  *
  *  AudioRecord (44.1 kHz mono PCM16, UNPROCESSED or VOICE_RECOGNITION)
  *    → TransientGate (threshold, 25 ms skip, 8192-sample capture, 400 ms cooldown)
- *    → SpectrumAnalyzer (Hann + FFT + parabolic peak in the active band) + sizzle ratio
+ *    → SpectrumAnalyzer (Hann + FFT + top-3 parabolic peaks) → OvertoneSelector (f11 vs f01/f21) + sizzle ratio
  *    → DecayTracker (20 dB sustain)
  *
  * Runs on its own URGENT_AUDIO thread; results are published through [events].
@@ -57,8 +61,20 @@ class AudioTunerEngine(context: Context) {
     /** Human-readable capture source, e.g. "Unprocessed mic" or "USB: Scarlett 2i2". */
     val sourceLabel: StateFlow<String> = _sourceLabel.asStateFlow()
 
+    private val _noiseFloorDb = MutableStateFlow<Float?>(null)
+    /** Smoothed idle input *peak* level (dBFS) per 1024-sample buffer: the room noise the trigger must clear. */
+    val noiseFloorDb: StateFlow<Float?> = _noiseFloorDb.asStateFlow()
+
+    /** Where and how to look for the measured peak; written by the ViewModel, read at capture time. */
     @Volatile
-    var searchBand: Band = Band(45.0, 650.0)
+    var searchSpec: SearchSpec = SearchSpec(Band(45.0, 650.0), PeakMode.STRONGEST)
+
+    /** Onset jump (dB) for a new hit: 9 for microphones, 13 for piezo pickups. */
+    @Volatile
+    var onsetJumpDb: Double = TransientGate.DEFAULT_ONSET_JUMP_DB
+
+    /** Pending "ignore the input" request in samples (consumed by the audio thread). */
+    private val suppressRequest = AtomicInteger(0)
 
     @Volatile
     var thresholdDb: Double = -30.0
@@ -75,6 +91,15 @@ class AudioTunerEngine(context: Context) {
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = routeToExternalInput()
         override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = routeToExternalInput()
+    }
+
+    /**
+     * Ignore the microphone for [durationMs] (+250 ms) while the phone plays a tone or chime, so the
+     * speaker output can never be detected as a drum hit.
+     */
+    fun suppressInput(durationMs: Double) {
+        val samples = ((durationMs + SUPPRESS_TAIL_MS) * SAMPLE_RATE / 1000.0).toInt()
+        suppressRequest.accumulateAndGet(samples) { a, b -> maxOf(a, b) }
     }
 
     fun isUnprocessedSupported(): Boolean =
@@ -199,6 +224,7 @@ class AudioTunerEngine(context: Context) {
         var bufferStart = 0L
         var triggerOffsetInBuffer = -1
         var noiseFloorDb = -90.0
+        var peakFloorDb: Double? = null
 
         val gate = TransientGate(
             sampleRate = SAMPLE_RATE,
@@ -216,19 +242,25 @@ class AudioTunerEngine(context: Context) {
                 }
 
                 override fun onCapture(buffer: FloatArray, triggerSampleIndex: Long) {
-                    val band = searchBand
+                    val spec = searchSpec
+                    val band = spec.band
                     analyzer.analyze(buffer)
-                    val peak = analyzer.findPeak(band.lowHz, band.highHz)
-                    // Reject peaks that are barely above the noise (e.g. a dead band)
-                    val valid = peak != null && peak.levelDb > MIN_PEAK_DB
+                    // Look a little below the lug band too, so a loud fundamental can be recognised
+                    val area = if (spec.mode == PeakMode.LUG_OVERTONE) OvertoneSelector.analysisBand(band) else band
+                    // Ignore peaks that are barely above the noise (e.g. a dead band)
+                    val peaks = analyzer.findPeaks(area.lowHz, area.highHz, OvertoneSelector.MAX_PEAKS)
+                        .filter { it.levelDb > MIN_PEAK_DB }
+                    val selection = OvertoneSelector.select(peaks, band, spec.mode)
                     val sizzle = SnareWire.sizzleRatio(analyzer)
                     _events.tryEmit(
                         EngineEvent.Hit(
                             id = currentId,
-                            frequencyHz = if (valid) peak!!.frequencyHz else null,
-                            peakLevelDb = peak?.levelDb,
+                            frequencyHz = selection.frequencyHz,
+                            peakLevelDb = selection.levelDb,
                             sizzleRatio = sizzle,
                             band = band,
+                            secondaryPeakHz = selection.secondaryPeakHz,
+                            detectedFundamentalHz = selection.detectedFundamentalHz,
                         )
                     )
                 }
@@ -259,6 +291,13 @@ class AudioTunerEngine(context: Context) {
             _inputLevelDb.value = TransientGate.ampToDb(peak.toDouble()).toFloat()
 
             gate.thresholdDb = thresholdDb
+            gate.onsetJumpDb = onsetJumpDb
+            val suppress = suppressRequest.getAndSet(0)
+            if (suppress > 0) {
+                gate.suppress(suppress)
+                // The tone would pollute the running sustain measurement: finish it from what we have
+                if (decay.isActive) decay.finish()?.let { _events.tryEmit(EngineEvent.Decay(currentId, it)) }
+            }
             triggerOffsetInBuffer = -1
             gate.process(samples, n)
 
@@ -271,11 +310,17 @@ class AudioTunerEngine(context: Context) {
                     decay.process(tail, tail.size)
                 }
                 if (result != null) _events.tryEmit(EngineEvent.Decay(currentId, result))
-            } else if (gate.state == TransientGate.State.IDLE) {
-                // Track the room noise floor while nothing is ringing
+            } else if (gate.state == TransientGate.State.IDLE && suppress == 0) {
+                // Track the room noise while nothing is ringing: RMS for the decay tracker,
+                // and the buffer peak (fast down, slow up) for the auto-threshold.
                 val rms = sqrt(sumSq / n)
                 val db = if (rms <= 1e-9) -120.0 else 20.0 * log10(rms)
                 noiseFloorDb = 0.95 * noiseFloorDb + 0.05 * db
+                val peakDb = TransientGate.ampToDb(peak.toDouble())
+                peakFloorDb = if (peakFloorDb == null) peakDb
+                else if (peakDb < peakFloorDb!!) 0.7 * peakFloorDb!! + 0.3 * peakDb
+                else 0.98 * peakFloorDb!! + 0.02 * peakDb
+                _noiseFloorDb.value = peakFloorDb!!.toFloat()
             }
             bufferStart += n
         }
@@ -289,5 +334,7 @@ class AudioTunerEngine(context: Context) {
         const val SILENCE_DB = -120.0
         /** Peaks quieter than this (dB re full-scale sine) are treated as "no tone". */
         const val MIN_PEAK_DB = -80.0
+        /** Extra input suppression after a tone/chime ends (room echo, speaker ring-out). */
+        const val SUPPRESS_TAIL_MS = 250.0
     }
 }

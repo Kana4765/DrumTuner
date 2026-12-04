@@ -1,14 +1,13 @@
 package com.drumtuner.app.tuning
 
-enum class DrumType(val label: String) {
+/** What kind of drum a shell is. A kit can contain any number of each. */
+enum class DrumRole(val label: String) {
     SNARE("Snare"),
-    TOM1("Tom 1"),
-    TOM2("Tom 2"),
-    FLOOR("Floor Tom"),
+    TOM("Rack Tom"),
+    FLOOR_TOM("Floor Tom"),
     KICK("Kick");
 
-    val isTom: Boolean get() = this == TOM1 || this == TOM2 || this == FLOOR
-    val isRackTom: Boolean get() = this == TOM1 || this == TOM2
+    val isTom: Boolean get() = this == TOM || this == FLOOR_TOM
 }
 
 enum class HeadSide(val label: String) {
@@ -28,7 +27,17 @@ data class Band(val lowHz: Double, val highHz: Double) {
     }
 }
 
-/** Expected f11 (lug overtone) search bands per drum. */
+/** How the engine should pick the measured peak inside the search band. */
+enum class PeakMode {
+    /** Tapping near a lug: prefer the f11 overtone, reject f01 / f21 hijacks. */
+    LUG_OVERTONE,
+    /** Take the strongest peak in the band (centre hits for f01, calibration f11 window). */
+    STRONGEST,
+}
+
+data class SearchSpec(val band: Band, val mode: PeakMode)
+
+/** Expected f11 (lug overtone) search bands per drum role. */
 object DetectionBands {
     val KICK = Band(45.0, 160.0)
     val FLOOR_TOM = Band(80.0, 260.0)
@@ -36,15 +45,15 @@ object DetectionBands {
     val SNARE_BATTER = Band(150.0, 500.0)
     val SNARE_RESONANT = Band(250.0, 650.0)
 
-    fun lugBand(drum: DrumType, side: HeadSide): Band = when (drum) {
-        DrumType.KICK -> KICK
-        DrumType.FLOOR -> FLOOR_TOM
-        DrumType.TOM1, DrumType.TOM2 -> RACK_TOM
-        DrumType.SNARE -> if (side == HeadSide.BATTER) SNARE_BATTER else SNARE_RESONANT
+    fun lugBand(role: DrumRole, side: HeadSide): Band = when (role) {
+        DrumRole.KICK -> KICK
+        DrumRole.FLOOR_TOM -> FLOOR_TOM
+        DrumRole.TOM -> RACK_TOM
+        DrumRole.SNARE -> if (side == HeadSide.BATTER) SNARE_BATTER else SNARE_RESONANT
     }
 
     /**
-     * Narrows the drum's band around a known target/baseline (±30 %, ≈ ±4.5 semitones) so that
+     * Narrows the role's band around a known target/baseline (±30 %, ≈ ±4.5 semitones) so that
      * the f01 fundamental or a strong neighbouring mode cannot be mistaken for the f11 lug tone.
      * If the target sits outside the nominal band, the target window wins.
      */
@@ -55,10 +64,14 @@ object DetectionBands {
         return if (inter != null && inter.width >= window.width * 0.3) inter else window
     }
 
-    /** Band for a centre hit (fundamental f01) during the line check. */
-    fun fundamentalBand(drum: DrumType, targetHz: Double?): Band {
+    /** Band for a centre hit (fundamental f01): line check, wire pitch, calibration step 1. */
+    fun fundamentalBand(role: DrumRole, targetHz: Double?): Band {
         if (targetHz != null && targetHz > 0.0) return Band(targetHz / 1.35, targetHz * 1.35)
-        val lug = lugBand(drum, HeadSide.BATTER)
+        val lug = lugBand(role, HeadSide.BATTER)
         return Band(lug.lowHz / DrumAcoustics.F11_OVER_F01 * 0.8, lug.highHz / DrumAcoustics.F11_OVER_F01 * 1.1)
     }
+
+    /** Band for calibration step 2: the f11 tone of a drum whose f01 was just measured. */
+    fun calibrationOvertoneBand(f01Hz: Double): Band =
+        Band(f01Hz * DrumAcoustics.MIN_CALIBRATED_RATIO * 0.98, f01Hz * DrumAcoustics.MAX_CALIBRATED_RATIO * 1.02)
 }
