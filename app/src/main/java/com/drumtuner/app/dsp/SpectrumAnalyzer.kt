@@ -14,13 +14,12 @@ object HannWindow {
         DoubleArray(size) { 0.5 - 0.5 * cos(2.0 * PI * it / size) }
 }
 
+/** One interpolated spectral peak. */
 data class SpectralPeak(
     /** Interpolated frequency in Hz. */
     val frequencyHz: Double,
     /** Peak level in dB relative to a full-scale sine. */
     val levelDb: Double,
-    /** Integer FFT bin of the raw maximum. */
-    val bin: Int,
 )
 
 /**
@@ -67,32 +66,38 @@ class SpectrumAnalyzer(
      * interpolation over bins k-1, k, k+1 on the log-magnitude spectrum.
      * Returns null if the band contains no local maximum.
      */
-    fun findPeak(lowHz: Double, highHz: Double): SpectralPeak? {
+    fun findPeak(lowHz: Double, highHz: Double): SpectralPeak? = findPeaks(lowHz, highHz, 1).firstOrNull()
+
+    /**
+     * Up to [maxPeaks] local maxima between [lowHz] and [highHz], each parabolically interpolated,
+     * sorted by level (loudest first).
+     */
+    fun findPeaks(lowHz: Double, highHz: Double, maxPeaks: Int = 3): List<SpectralPeak> {
         val first = max(1, ceil(lowHz / binHz).toInt())
         val last = min(power.size - 2, floor(highHz / binHz).toInt())
-        if (first > last) return null
+        if (first > last || maxPeaks <= 0) return emptyList()
 
-        var best = -1
-        var bestPower = 0.0
+        // Collect local maxima, keep the strongest maxPeaks bins
+        val bins = ArrayList<Int>()
         for (k in first..last) {
             val p = power[k]
-            if (p > bestPower && p >= power[k - 1] && p >= power[k + 1]) {
-                best = k
-                bestPower = p
-            }
+            if (p > 0.0 && p > power[k - 1] && p >= power[k + 1]) bins += k
         }
-        if (best < 0 || bestPower <= 0.0) return null
+        if (bins.isEmpty()) return emptyList()
+        bins.sortByDescending { power[it] }
+        return bins.take(maxPeaks).map { interpolate(it) }.sortedByDescending { it.levelDb }
+    }
 
-        val a = log10(power[best - 1] + TINY)
-        val b = log10(power[best] + TINY)
-        val c = log10(power[best + 1] + TINY)
+    private fun interpolate(k: Int): SpectralPeak {
+        val a = log10(power[k - 1] + TINY)
+        val b = log10(power[k] + TINY)
+        val c = log10(power[k + 1] + TINY)
         val denom = a - 2.0 * b + c
         val delta = if (denom != 0.0) (0.5 * (a - c) / denom).coerceIn(-0.5, 0.5) else 0.0
-
         // Peak height of the fitted parabola (in log10 power units)
         val peakLog = b - 0.25 * (a - c) * delta
         val levelDb = 10.0 * (peakLog - log10(fullScalePower))
-        return SpectralPeak((best + delta) * binHz, levelDb, best)
+        return SpectralPeak((k + delta) * binHz, levelDb)
     }
 
     /** Sum of |X[k]|² for bins whose centre lies in [lowHz, highHz]. */

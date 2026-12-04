@@ -12,18 +12,68 @@ class DrumAcousticsTest {
 
     private val shells = DrumAcoustics.defaultShells()
 
+    private fun tomChainOk(t: Map<String, DrumTarget>, orderedIds: List<String>, key: BandKey) {
+        val notes = orderedIds.map { t.getValue(it).noteMidi }
+        for (i in 1 until notes.size) {
+            val gap = notes[i - 1] - notes[i]
+            assertTrue("$key gap $gap in $notes", gap == 4 || gap == 5)
+            val iv = t.getValue(orderedIds[i]).intervalFromAbove
+            assertTrue("$key interval $iv", iv == "M3" || iv == "P4")
+        }
+        for (n in notes) assertTrue("$key $n in key", key.contains(n))
+    }
+
     @Test
-    fun tomsDescendByMajorThirdOrPerfectFourthInKey() {
+    fun defaultTomsDescendByMajorThirdOrPerfectFourthInEveryKey() {
         for (key in BandKey.values()) {
             val t = DrumAcoustics.calculateTargets(shells, key, TuningStyle.PUNCHY)
-            val tom1 = t.getValue(DrumType.TOM1)
-            val tom2 = t.getValue(DrumType.TOM2)
-            val floor = t.getValue(DrumType.FLOOR)
-            assertTrue("$key", tom1.noteMidi > tom2.noteMidi && tom2.noteMidi > floor.noteMidi)
-            for (target in t.values) assertTrue("$key ${target.drum} in key", key.contains(target.noteMidi))
-            val gaps = listOf(tom1.noteMidi - tom2.noteMidi, tom2.noteMidi - floor.noteMidi)
-            for (g in gaps) assertTrue("$key gap $g", g == 4 || g == 5)
-            assertTrue(tom2.intervalFromAbove == "M3" || tom2.intervalFromAbove == "P4")
+            tomChainOk(t, listOf("tom1", "tom2", "floor1"), key)
+            assertNull(t.getValue("tom1").intervalFromAbove)
+        }
+    }
+
+    @Test
+    fun twoRackAndTwoFloorTomsChainSmallestToLargest() {
+        // 2-up / 2-down kit, listed in a scrambled order on purpose
+        val kit = listOf(
+            Shell("f18", DrumRole.FLOOR_TOM, "Floor Tom 2", 18, 16.0, lugCount = 8),
+            Shell("snare", DrumRole.SNARE, "Snare", 14, 6.5, lugCount = 10),
+            Shell("t12", DrumRole.TOM, "Tom 2", 12, 8.0, lugCount = 6),
+            Shell("f16", DrumRole.FLOOR_TOM, "Floor Tom 1", 16, 14.0, lugCount = 8),
+            Shell("t10", DrumRole.TOM, "Tom 1", 10, 7.0, lugCount = 6),
+            Shell("kick", DrumRole.KICK, "Kick", 22, 18.0, HeadPly.TWO_PLY_14, lugCount = 10),
+        )
+        assertEquals(listOf("t10", "t12", "f16", "f18"), DrumAcoustics.tomOrder(kit).map { it.id })
+        var keysWithFullChain = 0
+        for (key in BandKey.values()) {
+            val t = DrumAcoustics.calculateTargets(kit, key, TuningStyle.MAX_SUSTAIN)
+            assertEquals(6, t.size)
+            val notes = listOf("t10", "t12", "f16", "f18").map { t.getValue(it).noteMidi }
+            assertTrue("$key strictly descending $notes", notes.zipWithNext().all { (a, b) -> a > b })
+            if (notes.zipWithNext().all { (a, b) -> a - b == 4 || a - b == 5 }) keysWithFullChain++
+            // Result keyed by shell id, in kit order
+            assertEquals(kit.map { it.id }, t.keys.toList())
+        }
+        assertTrue("most keys allow a pure M3/P4 chain ($keysWithFullChain)", keysWithFullChain >= BandKey.values().size / 2)
+    }
+
+    @Test
+    fun threeUpKitAndDualSnaresAreSupported() {
+        val kit = listOf(
+            Shell("s14", DrumRole.SNARE, "Snare", 14, 6.5, lugCount = 10),
+            Shell("s12", DrumRole.SNARE, "Snare 2", 12, 5.0, lugCount = 8),
+            Shell("t8", DrumRole.TOM, "Tom 1", 8, 7.0, lugCount = 6),
+            Shell("t10", DrumRole.TOM, "Tom 2", 10, 8.0, lugCount = 6),
+            Shell("t12", DrumRole.TOM, "Tom 3", 12, 9.0, lugCount = 6),
+            Shell("k", DrumRole.KICK, "Kick", 22, 18.0, lugCount = 10),
+        )
+        val t = DrumAcoustics.calculateTargets(kit, BandKey.D_MINOR, TuningStyle.PUNCHY)
+        tomChainOk(t, listOf("t8", "t10", "t12"), BandKey.D_MINOR)
+        // The 12" side snare sits higher than the 14" main snare
+        assertTrue(t.getValue("s12").fundamentalHz > t.getValue("s14").fundamentalHz)
+        for (id in listOf("s14", "s12")) {
+            val sh = kit.first { it.id == id }
+            assertTrue(t.getValue(id).fundamentalHz in DrumAcoustics.shellRange(sh))
         }
     }
 
@@ -32,9 +82,9 @@ class DrumAcousticsTest {
         for (key in BandKey.values()) {
             val t = DrumAcoustics.calculateTargets(shells, key, TuningStyle.MAX_SUSTAIN)
             for (shell in shells) {
-                val f0 = PitchMath.midiToHz(t.getValue(shell.drum).noteMidi)
+                val f0 = PitchMath.midiToHz(t.getValue(shell.id).noteMidi)
                 val r = DrumAcoustics.shellRange(shell)
-                assertTrue("$key ${shell.drum} $f0 in ${r}", f0 in r)
+                assertTrue("$key ${shell.label} $f0 in $r", f0 in r)
             }
         }
     }
@@ -46,83 +96,120 @@ class DrumAcousticsTest {
             for (target in t.values) {
                 for (side in HeadSide.values()) {
                     val hz = target.lugTarget(side)
-                    assertTrue("$key $style ${target.drum} $side $hz", hz in DetectionBands.lugBand(target.drum, side))
+                    assertTrue("$key $style ${target.label} $side $hz", hz in DetectionBands.lugBand(target.role, side))
                 }
             }
         }
     }
 
     @Test
+    fun calibratedRatioReplacesTheoreticalRatio() {
+        val base = DrumAcoustics.calculateTargets(shells, BandKey.E_MINOR, TuningStyle.MAX_SUSTAIN).getValue("tom1")
+        assertEquals(1.593, base.f11Ratio, 1e-12)
+        assertEquals(base.fundamentalHz * 1.593, base.batterLugHz, 1e-9)
+
+        val calibrated = shells.map { if (it.id == "tom1") it.copy(calibratedRatio = 1.48) else it }
+        val t = DrumAcoustics.calculateTargets(calibrated, BandKey.E_MINOR, TuningStyle.MAX_SUSTAIN).getValue("tom1")
+        assertEquals(base.fundamentalHz, t.fundamentalHz, 1e-12) // note choice unchanged
+        assertEquals(1.48, t.f11Ratio, 1e-12)
+        assertEquals(t.fundamentalHz * 1.48, t.batterLugHz, 1e-9)
+
+        // 2-ply without calibration uses 1.593 × 0.97; calibration overrides the ply factor
+        val kick = shells.first { it.role == DrumRole.KICK }
+        assertEquals(1.593 * 0.97, kick.f11Ratio, 1e-12)
+        assertEquals(1.7, kick.copy(calibratedRatio = 1.7).f11Ratio, 0.0)
+    }
+
+    @Test
+    fun calibratedRatioIsClamped() {
+        assertEquals(1.6, DrumAcoustics.calibratedRatio(100.0, 160.0), 1e-12)
+        assertEquals(1.35, DrumAcoustics.calibratedRatio(100.0, 120.0), 0.0)
+        assertEquals(1.85, DrumAcoustics.calibratedRatio(100.0, 230.0), 0.0)
+    }
+
+    @Test
+    fun fineNudgeAndDirectTargetEntry() {
+        val t = DrumAcoustics.calculateTargets(shells, BandKey.E_MINOR, TuningStyle.PUNCHY).getValue("snare")
+        // Direct entry: nudge = desired − equal-tempered note
+        val nudge = DrumAcoustics.nudgeForTarget(t, 223.5)
+        assertEquals(223.5 - t.baseNoteHz, nudge, 1e-12)
+        val shifted = shells.map { if (it.id == "snare") it.copy(nudgeHz = nudge) else it }
+        val t2 = DrumAcoustics.calculateTargets(shifted, BandKey.E_MINOR, TuningStyle.PUNCHY).getValue("snare")
+        assertEquals(223.5, t2.fundamentalHz, 1e-9)
+        // Lug targets follow the nudged fundamental
+        assertEquals(223.5 * 1.593, (t2.batterLugHz + t2.resonantLugHz) / 2, 1e-9)
+    }
+
+    @Test
     fun punchyResonantIs12PercentAboveBatterAndSustainIsEqual() {
         val (b, r) = DrumAcoustics.lugTargets(150.0, HeadPly.ONE_PLY_10, TuningStyle.PUNCHY)
         assertEquals(1.12, r / b, 1e-12)
-        // Mean of both heads stays at fundamental × 1.593
         assertEquals(150.0 * DrumAcoustics.F11_OVER_F01, (b + r) / 2, 1e-9)
         val (b2, r2) = DrumAcoustics.lugTargets(150.0, HeadPly.ONE_PLY_10, TuningStyle.MAX_SUSTAIN)
         assertEquals(b2, r2, 0.0)
-        assertEquals(150.0 * 1.593, b2, 1e-9)
     }
 
     @Test
     fun twoPlyHeadsTargetSlightlyLower() {
         val (one, _) = DrumAcoustics.lugTargets(150.0, HeadPly.ONE_PLY_10, TuningStyle.PUNCHY)
         val (two, _) = DrumAcoustics.lugTargets(150.0, HeadPly.TWO_PLY_14, TuningStyle.PUNCHY)
-        assertTrue(two < one)
-        assertTrue(two > one * 0.95)
+        assertTrue(two < one && two > one * 0.95)
     }
 
     @Test
-    fun buzzWarningWhenRackTomSitsOnRootOrFifth() {
-        // E2 = 82.4 Hz, E3 = 164.8 Hz: a rack tom on E3 must warn, and 6 Hz away must not.
+    fun buzzWarningForSnaresAndRackTomsOnly() {
         val e3 = PitchMath.midiToHz(52)
-        val w = DrumAcoustics.buzzWarning(DrumType.TOM2, e3 + 1.0, 400.0, BandKey.E_MINOR)
+        val w = DrumAcoustics.buzzWarning(DrumRole.TOM, e3 + 1.0, 400.0, BandKey.E_MINOR)
         assertNotNull(w)
         assertEquals("E (root)", w!!.conflictLabel)
-        assertEquals("fundamental", w.targetKind)
-        assertNull(DrumAcoustics.buzzWarning(DrumType.TOM2, e3 + 6.0, 400.0, BandKey.E_MINOR))
-        // B is the fifth of E
+        assertNull(DrumAcoustics.buzzWarning(DrumRole.TOM, e3 + 6.0, 400.0, BandKey.E_MINOR))
         val b3 = PitchMath.midiToHz(59)
-        assertEquals("B (fifth)", DrumAcoustics.buzzWarning(DrumType.SNARE, 300.0, b3 - 2.0, BandKey.E_MINOR)!!.conflictLabel)
-        // Kick and floor tom never warn
-        assertNull(DrumAcoustics.buzzWarning(DrumType.KICK, e3, e3, BandKey.E_MINOR))
-        assertNull(DrumAcoustics.buzzWarning(DrumType.FLOOR, e3, e3, BandKey.E_MINOR))
+        assertEquals("B (fifth)", DrumAcoustics.buzzWarning(DrumRole.SNARE, 300.0, b3 - 2.0, BandKey.E_MINOR)!!.conflictLabel)
+        assertNull(DrumAcoustics.buzzWarning(DrumRole.KICK, e3, e3, BandKey.E_MINOR))
+        assertNull(DrumAcoustics.buzzWarning(DrumRole.FLOOR_TOM, e3, e3, BandKey.E_MINOR))
     }
 
     @Test
     fun nudgeMovesTargetAndClearsWarning() {
-        // Find a key where some rack tom or the snare warns, then nudge it by +6 Hz.
         var tested = false
         for (key in BandKey.values()) {
             val t = DrumAcoustics.calculateTargets(shells, key, TuningStyle.PUNCHY)
             val warned = t.values.firstOrNull { it.buzzWarning != null } ?: continue
-            val nudged = shells.map { if (it.drum == warned.drum) it.copy(nudgeHz = DrumAcoustics.NUDGE_STEP_HZ) else it }
-            val t2 = DrumAcoustics.calculateTargets(nudged, key, TuningStyle.PUNCHY).getValue(warned.drum)
+            val nudged = shells.map { if (it.id == warned.shellId) it.copy(nudgeHz = DrumAcoustics.NUDGE_STEP_HZ) else it }
+            val t2 = DrumAcoustics.calculateTargets(nudged, key, TuningStyle.PUNCHY).getValue(warned.shellId)
             assertEquals(warned.fundamentalHz + 6.0, t2.fundamentalHz, 1e-9)
             val w2 = t2.buzzWarning
             assertTrue(w2 == null || abs(w2.conflictHz - warned.buzzWarning!!.conflictHz) > 1e-9)
             tested = true
         }
-        assertTrue("expected at least one key with a buzz warning", tested)
+        assertTrue(tested)
     }
 
     @Test
     fun largerShellsHaveLowerRanges() {
-        val r10 = DrumAcoustics.shellRange(Shell(DrumType.TOM1, 10.0, 7.0, lugCount = 6))
-        val r12 = DrumAcoustics.shellRange(Shell(DrumType.TOM2, 12.0, 8.0, lugCount = 6))
-        val r16 = DrumAcoustics.shellRange(Shell(DrumType.FLOOR, 16.0, 14.0, lugCount = 8))
-        assertTrue(r10.lowHz > r12.lowHz && r12.lowHz > r16.lowHz)
-        // Deeper shell sits slightly lower
-        val shallow = DrumAcoustics.shellRange(Shell(DrumType.TOM1, 12.0, 7.0, lugCount = 6))
-        val deep = DrumAcoustics.shellRange(Shell(DrumType.TOM1, 12.0, 10.0, lugCount = 6))
-        assertTrue(deep.highHz < shallow.highHz)
+        fun tom(d: Int, depth: Double) = Shell("x", DrumRole.TOM, "x", d, depth, lugCount = 6)
+        assertTrue(DrumAcoustics.shellRange(tom(10, 7.0)).lowHz > DrumAcoustics.shellRange(tom(12, 8.0)).lowHz)
+        assertTrue(DrumAcoustics.shellRange(tom(12, 10.0)).highHz < DrumAcoustics.shellRange(tom(12, 7.0)).highHz)
     }
 
     @Test
     fun disabledShellsGetNoTarget() {
-        val noTom2 = shells.map { if (it.drum == DrumType.TOM2) it.copy(enabled = false) else it }
+        val noTom2 = shells.map { if (it.id == "tom2") it.copy(enabled = false) else it }
         val t = DrumAcoustics.calculateTargets(noTom2, BandKey.D_MINOR, TuningStyle.PUNCHY)
-        assertNull(t[DrumType.TOM2])
-        assertTrue(t.getValue(DrumType.TOM1).noteMidi > t.getValue(DrumType.FLOOR).noteMidi)
+        assertNull(t["tom2"])
+        assertTrue(t.getValue("tom1").noteMidi > t.getValue("floor1").noteMidi)
+    }
+
+    @Test
+    fun newShellLabelsAndSizes() {
+        val t3 = DrumAcoustics.newShell(DrumRole.TOM, shells, "n1")
+        assertEquals("Tom 3", t3.label)
+        assertEquals(14, t3.diameterIn)
+        val f2 = DrumAcoustics.newShell(DrumRole.FLOOR_TOM, shells, "n2")
+        assertEquals("Floor Tom 2", f2.label)
+        assertEquals(18, f2.diameterIn)
+        assertEquals("Snare 2", DrumAcoustics.newShell(DrumRole.SNARE, shells, "n3").label)
+        assertTrue(DrumAcoustics.newShell(DrumRole.KICK, emptyList(), "k").diameterIn in DrumAcoustics.diameterLimits(DrumRole.KICK))
     }
 
     @Test

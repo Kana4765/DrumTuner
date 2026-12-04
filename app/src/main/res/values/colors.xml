@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="stage_black">#FF000000</color>
-    <color name="ic_launcher_background">#FF101010</color>
+    <!-- Stage Graphite (default theme) window colours; Compose re-tints the bars at runtime. -->
+    <color name="graphite_background">#FF16181C</color>
+    <color name="graphite_surface">#FF1F2228</color>
+    <color name="ic_launcher_background">#FF16181C</color>
 </resources>

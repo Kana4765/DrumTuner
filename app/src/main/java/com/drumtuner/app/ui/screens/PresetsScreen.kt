@@ -1,5 +1,3 @@
-@file:OptIn(ExperimentalMaterial3Api::class)
-
 package com.drumtuner.app.ui.screens
 
 import android.net.Uri
@@ -15,12 +13,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -37,8 +31,11 @@ import com.drumtuner.app.TunerViewModel
 import com.drumtuner.app.data.KitProfile
 import com.drumtuner.app.session.SessionState
 import com.drumtuner.app.ui.components.Badge
+import com.drumtuner.app.ui.components.ConfirmDialog
 import com.drumtuner.app.ui.components.SectionCard
-import com.drumtuner.app.ui.theme.StageColors
+import com.drumtuner.app.ui.components.SmallButton
+import com.drumtuner.app.ui.components.TextEntryDialog
+import com.drumtuner.app.ui.theme.LocalStagePalette
 
 private sealed interface PresetDialog {
     data object New : PresetDialog
@@ -48,6 +45,7 @@ private sealed interface PresetDialog {
 
 @Composable
 fun PresetsScreen(vm: TunerViewModel, state: SessionState) {
+    val p = LocalStagePalette.current
     var dialog by remember { mutableStateOf<PresetDialog?>(null) }
 
     val exportLauncher = rememberLauncherForActivityResult(
@@ -65,13 +63,9 @@ fun PresetsScreen(vm: TunerViewModel, state: SessionState) {
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("Kit Presets", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-        Text(
-            "Saved on this device only. No account, no internet.",
-            color = StageColors.TextDim,
-            fontSize = 13.sp,
-        )
-        state.message?.let { Text(it, color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold) }
+        Text("Kit Presets", color = p.textPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+        Text("Saved on this device only. No account, no internet.", color = p.textSecondary, fontSize = 13.sp)
+        state.message?.let { Text(it, color = p.accent, fontWeight = FontWeight.SemiBold) }
 
         state.kits.forEach { kit ->
             KitCard(
@@ -84,19 +78,21 @@ fun PresetsScreen(vm: TunerViewModel, state: SessionState) {
             )
         }
 
-        Button(onClick = { dialog = PresetDialog.New }, modifier = Modifier.fillMaxWidth()) { Text("+ New kit") }
+        Button(
+            onClick = { dialog = PresetDialog.New },
+            modifier = Modifier.fillMaxWidth(),
+            colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
+        ) { Text("+ New kit") }
 
         SectionCard("Offline JSON backup") {
             Text(
-                "Export all kits to a .json file (e.g. Downloads or a USB stick) and import them on another phone.",
-                color = StageColors.TextDim,
+                "Export all kits to a .json file (e.g. Downloads or a USB stick) and import them on another phone. Backups from v1 import too.",
+                color = p.textSecondary,
                 fontSize = 13.sp,
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = { exportLauncher.launch("drumtuner-kits.json") }) { Text("Export .json") }
-                OutlinedButton(onClick = { importLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) }) {
-                    Text("Import .json")
-                }
+                SmallButton("Export .json", onClick = { exportLauncher.launch("drumtuner-kits.json") })
+                SmallButton("Import .json", onClick = { importLauncher.launch(arrayOf("application/json", "text/plain", "application/octet-stream")) })
             }
         }
         Spacer(Modifier.height(12.dp))
@@ -104,26 +100,28 @@ fun PresetsScreen(vm: TunerViewModel, state: SessionState) {
 
     when (val d = dialog) {
         null -> Unit
-        PresetDialog.New -> NameDialog(
+        PresetDialog.New -> TextEntryDialog(
             title = "New kit",
+            label = "Kit name",
             initial = "",
+            maxLength = 40,
             onConfirm = { name -> vm.act { newKit(name) }; dialog = null },
             onDismiss = { dialog = null },
         )
-        is PresetDialog.Rename -> NameDialog(
+        is PresetDialog.Rename -> TextEntryDialog(
             title = "Rename kit",
+            label = "Kit name",
             initial = d.kit.name,
+            maxLength = 40,
             onConfirm = { name -> vm.act { renameKit(d.kit.id, name) }; dialog = null },
             onDismiss = { dialog = null },
         )
-        is PresetDialog.Delete -> AlertDialog(
-            onDismissRequest = { dialog = null },
-            title = { Text("Delete ${d.kit.name}?") },
-            text = { Text("This removes the kit from this device. Export a backup first if you might need it.") },
-            confirmButton = {
-                TextButton(onClick = { vm.act { deleteKit(d.kit.id) }; dialog = null }) { Text("Delete") }
-            },
-            dismissButton = { TextButton(onClick = { dialog = null }) { Text("Cancel") } },
+        is PresetDialog.Delete -> ConfirmDialog(
+            title = "Delete ${d.kit.name}?",
+            text = "This removes the kit and its saved measurements from this device. Export a backup first if you might need it.",
+            confirmLabel = "Delete",
+            onConfirm = { vm.act { deleteKit(d.kit.id) }; dialog = null },
+            onDismiss = { dialog = null },
         )
     }
 }
@@ -137,44 +135,28 @@ private fun KitCard(
     onDuplicate: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    SectionCard(title = null) {
+    val p = LocalStagePalette.current
+    SectionCard(title = null, borderColor = if (active) p.accent else null) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(kit.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            if (active) Badge("ACTIVE", StageColors.InTune)
+            Text(kit.name, color = p.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            if (active) Badge("ACTIVE", p.inTune)
         }
-        Text("${kit.key.label} · ${kit.style.label}", color = MaterialTheme.colorScheme.primary, fontSize = 13.sp)
+        Text("${kit.key.label} · ${kit.style.label} · ${kit.shells.count { it.enabled }} drums", color = p.accent, fontSize = 13.sp)
         Text(
-            kit.shells.filter { it.enabled }.joinToString("  ·  ") { "${it.drum.label} ${it.sizeLabel}" },
-            color = StageColors.TextDim,
+            kit.shells.filter { it.enabled }.joinToString("  ·  ") { "${it.label} ${it.sizeLabel}" },
+            color = p.textSecondary,
             fontSize = 13.sp,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (!active) Button(onClick = onUse) { Text("Use") }
-            TextButton(onClick = onRename) { Text("Rename") }
-            TextButton(onClick = onDuplicate) { Text("Duplicate") }
-            TextButton(onClick = onDelete) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (!active) {
+                Button(
+                    onClick = onUse,
+                    colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.onAccent),
+                ) { Text("Use") }
+            }
+            TextButton(onClick = onRename) { Text("Rename", color = p.accent) }
+            TextButton(onClick = onDuplicate) { Text("Duplicate", color = p.accent) }
+            TextButton(onClick = onDelete) { Text("Delete", color = p.far) }
         }
     }
-}
-
-@Composable
-private fun NameDialog(title: String, initial: String, onConfirm: (String) -> Unit, onDismiss: () -> Unit) {
-    var text by remember { mutableStateOf(initial) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            Column {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it.take(40) },
-                    label = { Text("Kit name") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-        },
-        confirmButton = { TextButton(onClick = { onConfirm(text) }) { Text("Save") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
-    )
 }

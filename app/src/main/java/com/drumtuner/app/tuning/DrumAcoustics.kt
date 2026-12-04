@@ -53,22 +53,29 @@ enum class BandKey(val label: String, val rootPitchClass: Int, val scale: ScaleT
     }
 }
 
-/** One registered drum shell. */
+/** One drum in a kit. A kit holds any number of shells (dual snares, 2 floor toms, …). */
 data class Shell(
-    val drum: DrumType,
-    val diameterIn: Double,
+    val id: String,
+    val role: DrumRole,
+    val label: String,
+    val diameterIn: Int,
     val depthIn: Double,
     val ply: HeadPly = HeadPly.ONE_PLY_10,
     val lugCount: Int,
     val enabled: Boolean = true,
-    /** Manual offset applied to the target fundamental (sympathetic buzz nudge). */
+    /** Manual offset applied to the target fundamental (buzz nudge, ±1 Hz trim, direct entry). */
     val nudgeHz: Double = 0.0,
+    /** Measured f11/f01 ratio from "Calibrate Shell"; null → theoretical 1.593 × ply factor. */
+    val calibratedRatio: Double? = null,
     /** Reference centre-hit pitch saved from a line check. */
     val refPitchHz: Double? = null,
     /** Reference sustain saved from a line check. */
     val refDecayMs: Double? = null,
 ) {
-    val sizeLabel: String get() = "${fmt(diameterIn)}\"x${fmt(depthIn)}\""
+    val sizeLabel: String get() = "$diameterIn\"x${fmt(depthIn)}\""
+
+    /** Ratio used to convert this shell's fundamental into its lug (f11) target. */
+    val f11Ratio: Double get() = calibratedRatio ?: (DrumAcoustics.F11_OVER_F01 * ply.lugFactor)
 
     private fun fmt(v: Double): String = if (v == v.toLong().toDouble()) v.toLong().toString() else v.toString()
 }
@@ -83,14 +90,20 @@ data class BuzzWarning(
 )
 
 data class DrumTarget(
-    val drum: DrumType,
+    val shellId: String,
+    val role: DrumRole,
+    val label: String,
     val noteMidi: Int,
+    /** Equal-tempered frequency of [noteMidi], before the nudge. */
+    val baseNoteHz: Double,
     /** Target fundamental (f01) incl. nudge. */
     val fundamentalHz: Double,
     /** Target f11 lug frequency for the batter head. */
     val batterLugHz: Double,
     /** Target f11 lug frequency for the resonant head. */
     val resonantLugHz: Double,
+    /** Ratio used for the lug targets (calibrated or theoretical). */
+    val f11Ratio: Double,
     /** Interval from the next-higher tom, e.g. "P4" or "M3". */
     val intervalFromAbove: String? = null,
     val buzzWarning: BuzzWarning? = null,
@@ -104,9 +117,8 @@ data class DrumTarget(
  * Acoustic target calculator.
  *
  * Model (documented approximations):
- *  - An ideal circular membrane has f11 / f01 = j₁,₁ / j₀,₁ = 3.8317 / 2.4048 ≈ 1.593.
- *    The lug tone measured by tapping ~1" in from a lug is dominated by f11, so
- *    lug target = fundamental × 1.593 × ply factor.
+ *  - An ideal circular membrane has f11 / f01 = j₁,₁ / j₀,₁ = 3.8317 / 2.4048 ≈ 1.593. A shell can
+ *    replace that with its own measured ratio ([Shell.calibratedRatio]).
  *  - The perceived fundamental of a two-headed drum follows the mean of both heads, so with a
  *    resonant/batter ratio r: batter = 2·L/(1+r), resonant = r·batter, where L is the mean lug target.
  *  - Each shell has a practical ("shell-safe") fundamental range that depends on its diameter
@@ -116,6 +128,11 @@ object DrumAcoustics {
     const val F11_OVER_F01 = 1.593
     const val BUZZ_WINDOW_HZ = 3.0
     const val NUDGE_STEP_HZ = 6.0
+    const val FINE_STEP_HZ = 1.0
+    const val MIN_CALIBRATED_RATIO = 1.35
+    const val MAX_CALIBRATED_RATIO = 1.85
+    const val MIN_TARGET_HZ = 20.0
+    const val MAX_TARGET_HZ = 1000.0
 
     private data class RangePoint(val diameter: Double, val lowHz: Double, val highHz: Double)
 
@@ -143,17 +160,26 @@ object DrumAcoustics {
         RangePoint(14.0, 180.0, 270.0),
     )
 
+    /** Allowed diameters per role, used by the kit editor. */
+    fun diameterLimits(role: DrumRole): IntRange = when (role) {
+        DrumRole.KICK -> 16..28
+        DrumRole.SNARE -> 10..15
+        DrumRole.FLOOR_TOM -> 13..20
+        DrumRole.TOM -> 6..16
+    }
+
     /** Shell-safe fundamental range for a shell. */
     fun shellRange(shell: Shell): Band {
         val table: List<RangePoint>
         val typicalDepthRatio: Double
-        when (shell.drum) {
-            DrumType.KICK -> { table = KICK_RANGES; typicalDepthRatio = 0.8 }
-            DrumType.SNARE -> { table = SNARE_RANGES; typicalDepthRatio = 0.43 }
+        when (shell.role) {
+            DrumRole.KICK -> { table = KICK_RANGES; typicalDepthRatio = 0.8 }
+            DrumRole.SNARE -> { table = SNARE_RANGES; typicalDepthRatio = 0.43 }
             else -> { table = TOM_RANGES; typicalDepthRatio = 0.75 }
         }
-        val base = interpolate(table, shell.diameterIn)
-        val ratio = if (shell.diameterIn > 0) shell.depthIn / shell.diameterIn else typicalDepthRatio
+        val diameter = shell.diameterIn.toDouble()
+        val base = interpolate(table, diameter)
+        val ratio = if (diameter > 0) shell.depthIn / diameter else typicalDepthRatio
         // Deeper shells have more air mass and sit slightly lower.
         val depthFactor = (1.0 - 0.08 * (ratio - typicalDepthRatio)).coerceIn(0.93, 1.05)
         return Band(base.lowHz * depthFactor, base.highHz * depthFactor)
@@ -176,9 +202,9 @@ object DrumAcoustics {
     private fun geo(a: Double, b: Double, t: Double): Double = exp(ln(a) + (ln(b) - ln(a)) * t)
 
     /** Preferred position inside the range, 0 = bottom, 1 = top (log scale). */
-    private fun preferredPosition(drum: DrumType): Double = when (drum) {
-        DrumType.KICK -> 0.45
-        DrumType.SNARE -> 0.5
+    private fun preferredPosition(role: DrumRole): Double = when (role) {
+        DrumRole.KICK -> 0.45
+        DrumRole.SNARE -> 0.5
         else -> 0.55
     }
 
@@ -186,7 +212,7 @@ object DrumAcoustics {
         val r = shellRange(shell)
         val lo = PitchMath.hzToMidi(r.lowHz)
         val hi = PitchMath.hzToMidi(r.highHz)
-        return lo + (hi - lo) * preferredPosition(shell.drum)
+        return lo + (hi - lo) * preferredPosition(shell.role)
     }
 
     private fun scaleNotesIn(range: Band, key: BandKey): List<Int> {
@@ -196,31 +222,38 @@ object DrumAcoustics {
     }
 
     fun intervalName(semitones: Int): String = when (semitones) {
-        1 -> "m2"; 2 -> "M2"; 3 -> "m3"; 4 -> "M3"; 5 -> "P4"; 6 -> "TT"
+        0 -> "P1"; 1 -> "m2"; 2 -> "M2"; 3 -> "m3"; 4 -> "M3"; 5 -> "P4"; 6 -> "TT"
         7 -> "P5"; 8 -> "m6"; 9 -> "M6"; 10 -> "m7"; 11 -> "M7"; 12 -> "P8"
         else -> "${semitones}st"
     }
 
+    /** Toms ordered highest-pitched first: smallest diameter, rack before floor, then kit order. */
+    fun tomOrder(shells: List<Shell>): List<Shell> {
+        val indexed = shells.withIndex().filter { it.value.enabled && it.value.role.isTom }
+        return indexed.sortedWith(
+            compareBy<IndexedValue<Shell>>({ it.value.diameterIn }, { if (it.value.role == DrumRole.TOM) 0 else 1 }, { it.index })
+        ).map { it.value }
+    }
+
     /**
-     * Chooses notes for the toms (highest to lowest) spaced by a Major 3rd or Perfect 4th
-     * inside the key, minimising the distance from each shell's sweet spot.
-     * Returns pairs of (midi note, interval-from-above or null).
+     * Chooses notes for toms already in [tomOrder] (highest first), spaced downward by a Perfect 4th
+     * or Major 3rd inside the key, minimising the distance from each shell's sweet spot.
+     * Returns (midi note, interval-from-above or null) in the same order.
      */
-    fun chooseTomNotes(toms: List<Shell>, key: BandKey): List<Pair<Int, String?>> {
-        if (toms.isEmpty()) return emptyList()
-        val sorted = toms.sortedBy { it.diameterIn }
-        val firstCandidates = scaleNotesIn(shellRange(sorted[0]), key)
-            .ifEmpty { listOf(Math.round(centerMidi(sorted[0])).toInt()) }
+    fun chooseTomNotes(sortedToms: List<Shell>, key: BandKey): List<Pair<Int, String?>> {
+        if (sortedToms.isEmpty()) return emptyList()
+        val firstCandidates = scaleNotesIn(shellRange(sortedToms[0]), key)
+            .ifEmpty { listOf(Math.round(centerMidi(sortedToms[0])).toInt()) }
 
         var bestCost = Double.MAX_VALUE
         var best: List<Pair<Int, String?>> = emptyList()
 
         for (start in firstCandidates) {
             val chain = mutableListOf<Pair<Int, String?>>(start to null)
-            var cost = abs(start - centerMidi(sorted[0]))
+            var cost = abs(start - centerMidi(sortedToms[0]))
             var prev = start
-            for (i in 1 until sorted.size) {
-                val shell = sorted[i]
+            for (i in 1 until sortedToms.size) {
+                val shell = sortedToms[i]
                 val range = shellRange(shell)
                 val center = centerMidi(shell)
                 val inRange = { m: Int -> PitchMath.midiToHz(m) in range }
@@ -248,9 +281,7 @@ object DrumAcoustics {
                 best = chain
             }
         }
-        // Map back from diameter order to the caller's order
-        val byShell = sorted.zip(best).toMap()
-        return toms.map { byShell.getValue(it) }
+        return best
     }
 
     private fun chooseSingleNote(shell: Shell, key: BandKey, preferRootOrFifth: Boolean): Int {
@@ -267,12 +298,25 @@ object DrumAcoustics {
         return notes.minByOrNull { abs(it - center) } ?: Math.round(center).toInt()
     }
 
-    fun lugTargets(fundamentalHz: Double, ply: HeadPly, style: TuningStyle): Pair<Double, Double> {
-        val meanLug = fundamentalHz * F11_OVER_F01 * ply.lugFactor
+    /** Batter/resonant lug targets for a fundamental, using the shell's f11/f01 ratio. */
+    fun lugTargets(fundamentalHz: Double, f11Ratio: Double, style: TuningStyle): Pair<Double, Double> {
+        val meanLug = fundamentalHz * f11Ratio
         val r = style.resonantRatio
         val batter = 2.0 * meanLug / (1.0 + r)
         return batter to batter * r
     }
+
+    /** Convenience overload using the theoretical ratio for a head type. */
+    fun lugTargets(fundamentalHz: Double, ply: HeadPly, style: TuningStyle): Pair<Double, Double> =
+        lugTargets(fundamentalHz, F11_OVER_F01 * ply.lugFactor, style)
+
+    /** Ratio saved by "Calibrate Shell" from a centre hit (f01) and a lug hit (f11). */
+    fun calibratedRatio(f01Hz: Double, f11Hz: Double): Double =
+        (f11Hz / f01Hz).coerceIn(MIN_CALIBRATED_RATIO, MAX_CALIBRATED_RATIO)
+
+    /** Nudge needed so that the target fundamental becomes exactly [desiredFundamentalHz]. */
+    fun nudgeForTarget(target: DrumTarget, desiredFundamentalHz: Double): Double =
+        desiredFundamentalHz.coerceIn(MIN_TARGET_HZ, MAX_TARGET_HZ) - target.baseNoteHz
 
     /** All root/fifth "bass note" frequencies between 30 Hz and 1 kHz for [key]. */
     fun rootAndFifthFrequencies(key: BandKey): List<Pair<String, Double>> {
@@ -289,8 +333,9 @@ object DrumAcoustics {
         return out
     }
 
-    fun buzzWarning(drum: DrumType, fundamentalHz: Double, batterLugHz: Double, key: BandKey): BuzzWarning? {
-        if (drum != DrumType.SNARE && !drum.isRackTom) return null
+    /** Snares and rack toms only: is a target within ±3 Hz of the key's root or fifth? */
+    fun buzzWarning(role: DrumRole, fundamentalHz: Double, batterLugHz: Double, key: BandKey): BuzzWarning? {
+        if (role != DrumRole.SNARE && role != DrumRole.TOM) return null
         var best: BuzzWarning? = null
         for ((label, hz) in rootAndFifthFrequencies(key)) {
             for ((kind, target) in listOf("fundamental" to fundamentalHz, "batter lug" to batterLugHz)) {
@@ -303,46 +348,81 @@ object DrumAcoustics {
         return best
     }
 
+    /** Targets for every enabled shell, keyed by shell id, in kit order. */
     fun calculateTargets(
         shells: List<Shell>,
         key: BandKey,
         style: TuningStyle,
-    ): Map<DrumType, DrumTarget> {
-        val enabled = shells.filter { it.enabled }
-        val notes = mutableMapOf<DrumType, Pair<Int, String?>>()
+    ): Map<String, DrumTarget> {
+        val notes = mutableMapOf<String, Pair<Int, String?>>()
 
-        val toms = enabled.filter { it.drum.isTom }
-        chooseTomNotes(toms, key).forEachIndexed { i, n -> notes[toms[i].drum] = n }
-        enabled.firstOrNull { it.drum == DrumType.SNARE }?.let {
-            notes[DrumType.SNARE] = chooseSingleNote(it, key, preferRootOrFifth = false) to null
-        }
-        enabled.firstOrNull { it.drum == DrumType.KICK }?.let {
-            notes[DrumType.KICK] = chooseSingleNote(it, key, preferRootOrFifth = true) to null
+        val toms = tomOrder(shells)
+        chooseTomNotes(toms, key).forEachIndexed { i, n -> notes[toms[i].id] = n }
+        for (shell in shells) {
+            if (!shell.enabled) continue
+            when (shell.role) {
+                DrumRole.SNARE -> notes[shell.id] = chooseSingleNote(shell, key, preferRootOrFifth = false) to null
+                DrumRole.KICK -> notes[shell.id] = chooseSingleNote(shell, key, preferRootOrFifth = true) to null
+                else -> Unit
+            }
         }
 
-        val result = linkedMapOf<DrumType, DrumTarget>()
-        for (shell in enabled) {
-            val (midi, interval) = notes[shell.drum] ?: continue
-            val f0 = PitchMath.midiToHz(midi) + shell.nudgeHz
-            val (batter, reso) = lugTargets(f0, shell.ply, style)
-            result[shell.drum] = DrumTarget(
-                drum = shell.drum,
+        val result = linkedMapOf<String, DrumTarget>()
+        for (shell in shells) {
+            if (!shell.enabled) continue
+            val (midi, interval) = notes[shell.id] ?: continue
+            val baseHz = PitchMath.midiToHz(midi)
+            val f0 = baseHz + shell.nudgeHz
+            val ratio = shell.f11Ratio
+            val (batter, reso) = lugTargets(f0, ratio, style)
+            result[shell.id] = DrumTarget(
+                shellId = shell.id,
+                role = shell.role,
+                label = shell.label,
                 noteMidi = midi,
+                baseNoteHz = baseHz,
                 fundamentalHz = f0,
                 batterLugHz = batter,
                 resonantLugHz = reso,
+                f11Ratio = ratio,
                 intervalFromAbove = interval,
-                buzzWarning = buzzWarning(shell.drum, f0, batter, key),
+                buzzWarning = buzzWarning(shell.role, f0, batter, key),
             )
         }
         return result
     }
 
     fun defaultShells(): List<Shell> = listOf(
-        Shell(DrumType.SNARE, 14.0, 6.5, HeadPly.ONE_PLY_10, lugCount = 10),
-        Shell(DrumType.TOM1, 10.0, 7.0, HeadPly.ONE_PLY_10, lugCount = 6),
-        Shell(DrumType.TOM2, 12.0, 8.0, HeadPly.ONE_PLY_10, lugCount = 6),
-        Shell(DrumType.FLOOR, 16.0, 14.0, HeadPly.ONE_PLY_10, lugCount = 8),
-        Shell(DrumType.KICK, 22.0, 18.0, HeadPly.TWO_PLY_14, lugCount = 10),
+        Shell("snare", DrumRole.SNARE, "Snare", 14, 6.5, HeadPly.ONE_PLY_10, lugCount = 10),
+        Shell("tom1", DrumRole.TOM, "Tom 1", 10, 7.0, HeadPly.ONE_PLY_10, lugCount = 6),
+        Shell("tom2", DrumRole.TOM, "Tom 2", 12, 8.0, HeadPly.ONE_PLY_10, lugCount = 6),
+        Shell("floor1", DrumRole.FLOOR_TOM, "Floor Tom", 16, 14.0, HeadPly.ONE_PLY_10, lugCount = 8),
+        Shell("kick", DrumRole.KICK, "Kick", 22, 18.0, HeadPly.TWO_PLY_14, lugCount = 10),
     )
+
+    /** Sensible new shell for "+ Add Drum", labelled and sized relative to what the kit already has. */
+    fun newShell(role: DrumRole, existing: List<Shell>, id: String): Shell {
+        val same = existing.filter { it.role == role }
+        val n = same.size + 1
+        val label = when (role) {
+            DrumRole.TOM -> "Tom $n"
+            DrumRole.FLOOR_TOM -> if (n == 1) "Floor Tom" else "Floor Tom $n"
+            DrumRole.SNARE -> if (n == 1) "Snare" else "Snare $n"
+            DrumRole.KICK -> if (n == 1) "Kick" else "Kick $n"
+        }
+        val limits = diameterLimits(role)
+        val largest = same.maxOfOrNull { it.diameterIn }
+        return when (role) {
+            DrumRole.SNARE -> Shell(id, role, label, if (largest == null) 14 else 12, if (largest == null) 6.5 else 5.0, lugCount = if (largest == null) 10 else 8)
+            DrumRole.TOM -> {
+                val d = ((largest ?: 8) + 2).coerceIn(limits.first, limits.last)
+                Shell(id, role, label, d, (d * 0.7).let { Math.round(it * 2) / 2.0 }, lugCount = 6)
+            }
+            DrumRole.FLOOR_TOM -> {
+                val d = ((largest ?: 14) + 2).coerceIn(limits.first, limits.last)
+                Shell(id, role, label, d, (d * 0.9).let { Math.round(it * 2) / 2.0 }, lugCount = 8)
+            }
+            DrumRole.KICK -> Shell(id, role, label, if (largest == null) 22 else 20, if (largest == null) 18.0 else 16.0, HeadPly.TWO_PLY_14, lugCount = 10)
+        }
+    }
 }

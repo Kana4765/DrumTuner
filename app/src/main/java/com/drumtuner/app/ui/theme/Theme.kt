@@ -1,56 +1,135 @@
 package com.drumtuner.app.ui.theme
 
+import android.app.Activity
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
+import com.drumtuner.app.session.AppTheme
 import com.drumtuner.app.session.Severity
 
-/** High-contrast stage palette: readable under hot lights and in dark rooms. */
-object StageColors {
-    val InTune = Color(0xFF00E676)
-    val Warn = Color(0xFFFFB300)
-    val Bad = Color(0xFFFF3D00)
-    val Accent = Color(0xFF00E5FF)
-    val Idle = Color(0xFF616161)
-    val Rim = Color(0xFF3C3C3C)
-    val Head = Color(0xFF141414)
-    val TextDim = Color(0xFFB0B0B0)
+/** All colours a screen needs, for one theme. */
+data class StagePalette(
+    val isLight: Boolean,
+    val background: Color,
+    val surface: Color,
+    /** Recessed well: meter tracks, drumhead, inactive rows. */
+    val well: Color,
+    val border: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val accent: Color,
+    val onAccent: Color,
+    val inTune: Color,
+    val near: Color,
+    val far: Color,
+    val baseline: Color,
+    val inactive: Color,
+) {
+    fun severity(s: Severity): Color = when (s) {
+        Severity.OK -> inTune
+        Severity.WARN -> near
+        Severity.BAD -> far
+        Severity.NEUTRAL -> baseline
+    }
+
+    /** Accent tinted into the surface, for highlighted rows. */
+    val accentContainer: Color get() = lerp(surface, accent, 0.18f)
 }
 
-fun Severity.color(): Color = when (this) {
-    Severity.OK -> StageColors.InTune
-    Severity.WARN -> StageColors.Warn
-    Severity.BAD -> StageColors.Bad
-    Severity.NEUTRAL -> StageColors.Accent
-}
-
-private val StageColorScheme = darkColorScheme(
-    primary = Color(0xFFFFB300),
-    onPrimary = Color.Black,
-    primaryContainer = Color(0xFF3D2B00),
-    onPrimaryContainer = Color(0xFFFFE08A),
-    secondary = Color(0xFF00E5FF),
-    onSecondary = Color.Black,
-    secondaryContainer = Color(0xFF003640),
-    onSecondaryContainer = Color(0xFFB3F4FF),
-    background = Color.Black,
-    onBackground = Color.White,
-    surface = Color(0xFF0E0E0E),
-    onSurface = Color.White,
-    surfaceVariant = Color(0xFF1E1E1E),
-    onSurfaceVariant = Color(0xFFD0D0D0),
-    error = Color(0xFFFF5252),
-    onError = Color.Black,
-    outline = Color(0xFF5A5A5A),
+/** Default dark theme: graphite surfaces, warm brass-amber accent, matte status colours. */
+val StageGraphite = StagePalette(
+    isLight = false,
+    background = Color(0xFF16181C),
+    surface = Color(0xFF1F2228),
+    well = Color(0xFF111317),
+    border = Color(0xFF2E333D),
+    textPrimary = Color(0xFFECEEF2),
+    textSecondary = Color(0xFF9CA3AF),
+    accent = Color(0xFFD99B26),
+    onAccent = Color(0xFF141518),
+    inTune = Color(0xFF3D9970),
+    near = Color(0xFFD4943A),
+    far = Color(0xFFC85A48),
+    baseline = Color(0xFF4E89AE),
+    inactive = Color(0xFF4B5563),
 )
 
+/** Outdoor / bright-stage theme: paper surfaces, burnt crimson-rust accent. */
+val DaylightPaper = StagePalette(
+    isLight = true,
+    background = Color(0xFFF6F4EF),
+    surface = Color(0xFFFFFFFF),
+    well = Color(0xFFEAE6DD),
+    border = Color(0xFFD1CCC0),
+    textPrimary = Color(0xFF1B1D21),
+    textSecondary = Color(0xFF4B5563),
+    accent = Color(0xFFB8442F),
+    onAccent = Color(0xFFFAF8F5),
+    inTune = Color(0xFF2E7D5B),
+    near = Color(0xFFB87314),
+    far = Color(0xFFB8442F),
+    baseline = Color(0xFF2B6CB0),
+    inactive = Color(0xFF9CA3AF),
+)
+
+fun paletteFor(theme: AppTheme): StagePalette = when (theme) {
+    AppTheme.STAGE_GRAPHITE -> StageGraphite
+    AppTheme.DAYLIGHT_PAPER -> DaylightPaper
+}
+
+val LocalStagePalette = staticCompositionLocalOf { StageGraphite }
+
 @Composable
-fun DrumTunerTheme(content: @Composable () -> Unit) {
-    MaterialTheme(
-        colorScheme = StageColorScheme,
-        typography = Typography(),
-        content = content,
-    )
+fun DrumTunerTheme(theme: AppTheme, content: @Composable () -> Unit) {
+    val p = paletteFor(theme)
+    val scheme = if (p.isLight) {
+        lightColorScheme(
+            primary = p.accent, onPrimary = p.onAccent,
+            primaryContainer = p.accentContainer, onPrimaryContainer = p.textPrimary,
+            secondary = p.baseline, onSecondary = p.onAccent,
+            background = p.background, onBackground = p.textPrimary,
+            surface = p.surface, onSurface = p.textPrimary,
+            surfaceVariant = p.well, onSurfaceVariant = p.textSecondary,
+            outline = p.border, outlineVariant = p.border,
+            error = p.far, onError = p.onAccent,
+        )
+    } else {
+        darkColorScheme(
+            primary = p.accent, onPrimary = p.onAccent,
+            primaryContainer = p.accentContainer, onPrimaryContainer = p.textPrimary,
+            secondary = p.baseline, onSecondary = p.onAccent,
+            background = p.background, onBackground = p.textPrimary,
+            surface = p.surface, onSurface = p.textPrimary,
+            surfaceVariant = p.well, onSurfaceVariant = p.textSecondary,
+            outline = p.border, outlineVariant = p.border,
+            error = p.far, onError = p.onAccent,
+        )
+    }
+
+    // Match the Android status and navigation bars to the active theme
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as Activity).window
+            window.statusBarColor = p.background.toArgb()
+            window.navigationBarColor = p.surface.toArgb()
+            val controller = WindowCompat.getInsetsController(window, view)
+            controller.isAppearanceLightStatusBars = p.isLight
+            controller.isAppearanceLightNavigationBars = p.isLight
+        }
+    }
+
+    CompositionLocalProvider(LocalStagePalette provides p) {
+        MaterialTheme(colorScheme = scheme, typography = Typography(), content = content)
+    }
 }

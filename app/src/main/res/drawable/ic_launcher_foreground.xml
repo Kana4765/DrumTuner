@@ -13,7 +13,7 @@
     <!-- Rim -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#FFFFB300"
+        android:strokeColor="#FFD99B26"
         android:strokeWidth="4"
         android:pathData="M26,54 a28,28 0 1,0 56,0 a28,28 0 1,0 -56,0 Z" />
     <!-- Lugs -->
@@ -30,7 +30,7 @@
     <!-- Waveform -->
     <path
         android:fillColor="#00000000"
-        android:strokeColor="#FF00E676"
+        android:strokeColor="#FF3D9970"
         android:strokeWidth="3.5"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"

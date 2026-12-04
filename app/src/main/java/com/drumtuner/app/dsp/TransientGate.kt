@@ -56,6 +56,8 @@ class TransientGate(
 
     private var armed = true
     private var envelopeAmp = 0.0
+    /** Envelope (dB) before the previous level block: catches attacks that straddle two blocks. */
+    private var previousEnvelopeDb = SILENCE_DB
     private val releasePerSample = dbToAmp(-RELEASE_DB_PER_SECOND / sampleRate)
     private var skipRemaining = 0
     private var cooldownRemaining = 0
@@ -65,13 +67,31 @@ class TransientGate(
     private var totalSamples = 0L
 
     val rearmHysteresisDb = 3.0
-    val onsetJumpDb = 9.0
+
+    /** Jump above the envelope that counts as a new hit: 9 dB for mics, 13 dB for piezo pickups. */
+    @Volatile
+    var onsetJumpDb: Double = DEFAULT_ONSET_JUMP_DB
+
+    /** Samples still to ignore (tone/chime playback): no triggers while > 0. */
+    private var suppressRemaining = 0
+
+    /** Ignore the input for [samples] samples, e.g. while the phone itself plays a chime. */
+    fun suppress(samples: Int) {
+        suppressRemaining = maxOf(suppressRemaining, samples)
+        if (state == State.SKIP || state == State.CAPTURE) {
+            // Abandon a capture that would be polluted by the chime
+            state = State.COOLDOWN
+            cooldownRemaining = 0
+        }
+    }
     val releaseDbPerSecond = RELEASE_DB_PER_SECOND
 
     fun reset() {
         state = State.IDLE
         armed = true
         envelopeAmp = 0.0
+        previousEnvelopeDb = SILENCE_DB
+        suppressRemaining = 0
         skipRemaining = 0
         cooldownRemaining = 0
         capturePos = 0
@@ -88,6 +108,18 @@ class TransientGate(
                     val peakDb = ampToDb(peak)
                     lastBlockPeakDb = peakDb
                     val envelopeBeforeDb = ampToDb(envelopeAmp)
+                    val jumpReferenceDb = minOf(envelopeBeforeDb, previousEnvelopeDb)
+                    previousEnvelopeDb = envelopeBeforeDb
+
+                    if (suppressRemaining > 0) {
+                        updateEnvelope(peak, n)
+                        suppressRemaining -= n
+                        // Re-arm only from a quiet input once the chime is over
+                        armed = false
+                        totalSamples += n
+                        i += n
+                        continue
+                    }
 
                     if (state == State.COOLDOWN) {
                         updateEnvelope(peak, n)
@@ -98,7 +130,7 @@ class TransientGate(
                         continue
                     }
 
-                    val risingEdge = armed || (peakDb - envelopeBeforeDb >= onsetJumpDb)
+                    val risingEdge = armed || (peakDb - jumpReferenceDb >= onsetJumpDb)
                     if (peak >= thresholdAmp && risingEdge) {
                         // Sample-accurate onset: first sample at/above threshold inside this block
                         var onset = i
@@ -177,6 +209,8 @@ class TransientGate(
         const val SILENCE_DB = -120.0
         /** Envelope release: 100 dB/s (≈ 0.3 dB per 128-sample block). */
         const val RELEASE_DB_PER_SECOND = 100.0
+        const val DEFAULT_ONSET_JUMP_DB = 9.0
+        const val PIEZO_ONSET_JUMP_DB = 13.0
 
         fun ampToDb(amp: Double): Double = if (amp <= 1e-6) SILENCE_DB else max(SILENCE_DB, 20.0 * log10(amp))
         fun dbToAmp(db: Double): Double = 10.0.pow(db / 20.0)

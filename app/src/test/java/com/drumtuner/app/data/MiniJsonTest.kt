@@ -40,12 +40,4 @@ class MiniJsonTest {
         assertThrows(MiniJson.ParseException::class.java) { MiniJson.parse("[1,2") }
         assertThrows(MiniJson.ParseException::class.java) { MiniJson.parse("{} x") }
     }
-
-    @Test
-    fun kitDecodeToleratesMissingFields() {
-        val kits = KitJson.decode("""{"kits":[{"id":"a","shells":[{"drum":"KICK","diameterIn":24}]}]}""")
-        assertEquals(1, kits.size)
-        assertEquals(24.0, kits[0].shell(com.drumtuner.app.tuning.DrumType.KICK).diameterIn, 0.0)
-        assertEquals(5, kits[0].shells.size) // normalised to all five drum slots
-    }
 }

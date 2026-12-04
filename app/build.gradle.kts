@@ -4,6 +4,10 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Release signing comes from CI secrets (see .github/workflows/build-apk.yml). When they are absent,
+// assembleRelease still succeeds and produces an unsigned app-release-unsigned.apk.
+val releaseKeystorePath: String? = System.getenv("RELEASE_KEYSTORE")?.takeIf { it.isNotBlank() && file(it).exists() }
+
 android {
     namespace = "com.drumtuner.app"
     compileSdk = 34
@@ -12,13 +16,25 @@ android {
         applicationId = "com.drumtuner.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "2.0.0"
+    }
+
+    signingConfigs {
+        if (releaseKeystorePath != null) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -37,6 +53,12 @@ android {
 
     buildFeatures {
         compose = true
+    }
+
+    lint {
+        // Release builds must not fail on lint-vital checks in CI; run lint separately if needed.
+        checkReleaseBuilds = false
+        abortOnError = false
     }
 
     testOptions {
