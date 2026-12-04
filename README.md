@@ -17,14 +17,16 @@ Every push to `main`/`master` builds the app in GitHub Actions:
 
 To rebuild without pushing, go to **Actions → Build DrumTuner APK → Run workflow**.
 
-## Features
+## Features (v2)
 
 | Tab | What it does |
 |---|---|
-| **Tuner** | Pick a drum (Snare, Tom 1, Tom 2, Floor Tom, Kick), choose Batter or Resonant, and set the lug count (4–12). The lug radar shows each lug's ±Hz. The centre readout shows Hz, delta, TIGHTEN ↑ / IN TUNE ✓ / LOOSEN ↓, note + cents, sustain, and hit dots. The tuner auto-advances along the star pattern. Tap any lug to re-measure it. Also here: Reset Head, a Dead-Head warning, and the trigger threshold slider with a live meter. |
-| **Kit & Key** | Shell sizes, 1-ply/2-ply heads, Punchy (reso +12 %) or Max Sustain, and band key. From these it calculates tom notes spaced by M3/P4 inside each shell's safe range, plus batter/reso lug targets. Shows a sympathetic-buzz warning with −6/+6 Hz nudges. |
-| **Soundcheck** | Snare Wire Tension Meter (Rattly → Crisp Sweet Spot → Choked) and a 60-second line check that compares each drum's pitch and sustain with the saved reference. |
-| **Presets** | Multiple kit profiles saved on the device. Export/import them as `.json` through the Android file picker. |
+| **Tuner** | Fits one portrait screen with no scrolling; at 600 dp or wider (landscape phones, tablets) it splits into two panes. Pick a drum from the kit's own list and choose Batter or Resonant. The lug count is shown as a read-only pill (`6 LUGS`). The lug radar shows each lug's ±Hz. The centre readout shows Hz, delta, TIGHTEN ↑ / IN TUNE ✓ / LOOSEN ↓, note + cents, sustain and hit dots, with an `f11 … · f01 …` line underneath. The tuner auto-advances along the star pattern. Also here: Reset Head (with "Saved Xm ago" when restored), ▶ Target tone (Mode B), the trigger threshold (−60…0 dBFS) with **Auto** (12 dB above room noise), and the Phone Mic / USB Mic / Piezo input profile. |
+| **Kit & Key** | Any number of drums: add a Snare, Rack Tom, Floor Tom or Kick, then rename, reorder or delete them. Each drum has its size, head type and lug count. You also set the band key and style. Toms chain down by M3/P4 from smallest to largest. Every drum has −6/−1/+1/+6 Hz nudges, tap-to-type target Hz, a ▶ f01 tone, and **Calibrate** (2-tap f01 → f11 ratio). |
+| **Soundcheck** | Snare Wire Tension Meter (Rattly → Crisp Sweet Spot → Choked) and a line check of every enabled drum against saved references. |
+| **Presets** | Multiple kits stored locally. Export/import them as `.json` through the Android file picker (writes v2 and reads v1 backups). |
+
+Header: **Graphite** (dark, default) / **Paper** (bright stage) theme toggle, and on the Tuner tab a 🔔 lock-chime toggle (880 Hz blip per locked lug, rising two-note chime on "Head complete"; the mic is ignored while a chime or tone plays).
 
 ### Tuning modes
 * **A · Relative:** Lug 1 sets the 0.0 Hz baseline, and every other lug is compared with it.
@@ -32,31 +34,36 @@ To rebuild without pushing, go to **Actions → Build DrumTuner APK → Run work
 
 ## How the measurement works
 
-1. **Capture:** `AudioRecord` at 44.1 kHz mono PCM16, using `UNPROCESSED` when the device reports support and `VOICE_RECOGNITION` otherwise (both bypass AGC and noise suppression). USB-C interfaces and wired/piezo inputs are preferred automatically when plugged in.
-2. **Transient gate:** a hit crossing the threshold triggers a capture. The first 25 ms (1,102 samples) of stick impact are discarded, then 8,192 samples (≈185.8 ms) of resonance are captured. After that comes a 400 ms cooldown. A peak-hold envelope ensures a ringing drum can't retrigger itself.
-3. **Pitch:** Hann window → FFT → strongest peak in the drum's f11 band (Kick 45–160, Floor 80–260, Rack 110–420, Snare batter 150–500, Snare reso 250–650 Hz). Once a baseline or target exists, the band narrows to ±30 % around it. Parabolic interpolation on log-magnitude refines the peak (worst case < 0.09 Hz on synthetic decaying tones).
-4. **Smart 2-to-3 hit filter:** if two hits agree within ±0.5 Hz, their average locks. Otherwise a third hit is requested and the median of the three locks.
-5. **Sustain:** the time for the 10 ms RMS envelope to fall 20 dB. If the envelope is interrupted or reaches the noise floor first, the time is extrapolated from a linear fit.
-6. **Wire sizzle:** energy at 3–8 kHz ÷ energy at 150–450 Hz.
+1. **Capture:** `AudioRecord` at 44.1 kHz mono PCM16, using `UNPROCESSED` when the device reports support and `VOICE_RECOGNITION` otherwise. USB-C interfaces and wired/piezo inputs are preferred automatically when plugged in.
+2. **Transient gate:** a hit triggers a capture once it crosses the threshold and rises at least 9 dB (13 dB in Piezo mode) above the recent level, so a drum that is still ringing doesn't retrigger. The first 25 ms of stick impact are skipped, 8,192 samples are captured, then there is a 400 ms cooldown.
+3. **Pitch:** Hann window → FFT → the **top 3 peaks**, parabolically interpolated. `OvertoneSelector` uses membrane mode ratios to stop the fundamental (f11/f01 ≈ 1.53–1.66, within 18 dB) or the f21 overtone (f21/f11 ≈ 1.30–1.38) from hijacking the lug reading.
+4. **Smart 2-to-3 hit filter:** if two hits agree within ±0.5 Hz, their average locks. Otherwise a third hit is requested and the median locks.
+5. **Sustain:** the time for the 10 ms RMS envelope to fall 20 dB, extrapolated if it is interrupted.
+6. **Targets:** f01 note chosen in key → lug target = f01 × the shell's ratio (calibrated, or 1.593 × ply factor), split between batter and resonant by tuning style.
 
-**Acoustic model (approximation):** an ideal membrane has f11/f01 ≈ 1.593. A two-headed drum's fundamental follows the mean of both heads, so batter = 2L/(1+r) and reso = r·batter. Here L is the mean lug target and r is the style ratio. 2-ply heads target about 3 % lower.
+Kits, preferences (`app_theme`, `chimesEnabled`, input profile, threshold) and head measurements (`heads_json`) are stored in SharedPreferences, so a tuning session survives the app being closed.
+
+## Release APK
+
+CI also builds `assembleRelease`. To get a **signed** release APK, add these repository secrets: `KEYSTORE_BASE64` (the base64 of your `.jks`), `KEYSTORE_PASSWORD`, `KEY_ALIAS` and `KEY_PASSWORD`. Without them the workflow uploads an unsigned `app-release-unsigned.apk` in the **DrumTuner-release-apk** artifact. Use the debug APK for direct installs.
 
 ## Project layout
 
 ```
 app/src/main/java/com/drumtuner/app/
-  dsp/        Fft, SpectrumAnalyzer (Hann + peak), TransientGate, DecayTracker, SnareWire, PitchMath
-  tuning/     DrumModel (bands), HitMedianFilter, StarPattern, DrumAcoustics (targets, buzz)
-  session/    TunerSession: all app state logic in pure Kotlin (unit-tested)
-  data/       KitProfile, KitJson + MiniJson (backup format), KitRepository (SharedPreferences)
-  audio/      AudioTunerEngine (AudioRecord thread), EngineEvent
+  dsp/        Fft, SpectrumAnalyzer (Hann + top-3 peaks), TransientGate, DecayTracker, SnareWire, PitchMath, ToneSynth
+  tuning/     DrumModel (roles, bands), OvertoneSelector, HitMedianFilter, StarPattern, DrumAcoustics
+  session/    TunerSession + HeadsJson: all app state logic in pure Kotlin (unit-tested)
+  data/       KitProfile, KitJson (v2, reads v1) + MiniJson, KitRepository (SharedPreferences)
+  audio/      AudioTunerEngine (AudioRecord thread), TonePlayer (AudioTrack), EngineEvent
   ui/         Compose screens, LugRadar canvas, stage theme
-app/src/test/ JUnit 4: FFT vs naive DFT, peak accuracy, gate timing/cooldown, decay,
-              2-of-3 median, star patterns, acoustics, session flow, JSON round-trip
+app/src/test/ 93 JUnit 4 tests: FFT, peak accuracy, f11/f01/f21 selection, gate timing,
+              onset profiles, tone synthesis, decay, 2-of-3 median, star patterns, dynamic-kit
+              acoustics, calibration, session flows, head persistence, KitJson v1→v2 migration
 ```
 
 ## Build stack
 
 Gradle 8.7 (installed by the workflow, no wrapper jar), AGP 8.5.2, Kotlin 2.0.0 + Compose Compiler plugin, JDK 17, compileSdk/targetSdk 34, minSdk 26, Compose BOM 2024.06.00 (Material 3).
 
-Local build: `gradle testDebugUnitTest assembleDebug`
+Local build: `gradle testDebugUnitTest assembleDebug assembleRelease`
